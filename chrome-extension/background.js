@@ -1,9 +1,11 @@
 const REPORT_CACHE_MS = 30 * 60 * 1000
 const NATIVE_HOST = "com.aethelguard.file_guard"
+const HEARTBEAT_ALARM = "aethelguard-extension-heartbeat"
 const reportCache = new Map()
 const pendingReports = new Map()
 const sourceReportCache = new Map()
 const notificationTimers = new Map()
+let heartbeatInProgress = false
 
 function normalizedPublicUrl(value) {
   let url
@@ -100,6 +102,66 @@ async function getSession(config) {
   }
   return session
 }
+
+async function sendHeartbeat() {
+  if (heartbeatInProgress) return
+  heartbeatInProgress = true
+
+  try {
+    const config = await getConfig()
+    let session = await getSession(config)
+    const endpoint = new URL("/api/extension/heartbeat", config.apiBaseUrl)
+    const send = (accessToken) => fetch(endpoint, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${accessToken}` },
+      cache: "no-store",
+    })
+
+    let response = await send(session.access_token)
+    if (response.status === 401) {
+      session = await refreshSession(config, session)
+      response = await send(session.access_token)
+    }
+    if (!response.ok) {
+      const body = await response.text()
+      throw new Error(body || `Heartbeat failed (HTTP ${response.status}).`)
+    }
+  } catch (error) {
+    console.error(
+      "Aethelguard extension heartbeat failed:",
+      error instanceof Error ? error.message : error,
+    )
+  } finally {
+    heartbeatInProgress = false
+  }
+}
+
+async function ensureHeartbeatAlarm() {
+  const alarm = await chrome.alarms.get(HEARTBEAT_ALARM)
+  if (!alarm) chrome.alarms.create(HEARTBEAT_ALARM, { periodInMinutes: 1 })
+}
+
+chrome.runtime.onInstalled.addListener(() => {
+  void ensureHeartbeatAlarm()
+  void sendHeartbeat()
+})
+
+chrome.runtime.onStartup.addListener(() => {
+  void ensureHeartbeatAlarm()
+  void sendHeartbeat()
+})
+
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === HEARTBEAT_ALARM) void sendHeartbeat()
+})
+
+chrome.storage.onChanged.addListener((changes, areaName) => {
+  if (areaName === "local" && changes.session?.newValue?.access_token) {
+    void sendHeartbeat()
+  }
+})
+
+void ensureHeartbeatAlarm()
 
 async function checkUrl(value) {
   const url = normalizedPublicUrl(value)

@@ -9,7 +9,7 @@
     "48": "icons/aethelguard.png",
     "128": "icons/aethelguard.png"
   },
-  "permissions": ["storage", "webNavigation", "downloads", "notifications", "nativeMessaging"],
+  "permissions": ["storage", "alarms", "webNavigation", "downloads", "notifications", "nativeMessaging"],
   "host_permissions": ["<all_urls>"],
   "background": {
     "service_worker": "background.js"
