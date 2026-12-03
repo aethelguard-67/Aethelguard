@@ -12,6 +12,8 @@ const pendingReports = new Map()
 const sourceReportCache = new Map()
 const notificationTimers = new Map()
 const releasedFileDownloads = new Map()
+const releasedFileDownloadUrls = new Map()
+const releasedFileDownloadIds = new Set()
 let heartbeatInProgress = false
 
 function normalizedPublicUrl(value) {
@@ -406,6 +408,7 @@ async function startReleasedFileDownload(incidentId) {
     sha256: result.sha256.toLowerCase(),
   })
 
+  trackReleasedFileDownloadUrl(nativeDownload.url)
   try {
     const fileName = result.fileName
       .replace(/[\\/:*?"<>|\u0000-\u001f]/g, "_")
@@ -415,6 +418,7 @@ async function startReleasedFileDownload(incidentId) {
       url: nativeDownload.url,
       filename: fileName,
     })
+    releasedFileDownloadIds.add(downloadId)
     const timer = setTimeout(() => finishReleasedFileDownload(downloadId), 30 * 60 * 1000)
     releasedFileDownloads.set(downloadId, { port: nativeDownload.port, timer })
 
@@ -427,6 +431,7 @@ async function startReleasedFileDownload(incidentId) {
       console.error("Unable to check released-file download state:", error)
     }
   } catch (error) {
+    consumeReleasedFileDownloadUrl(nativeDownload.url)
     nativeDownload.port.disconnect()
     throw error
   }
@@ -441,8 +446,34 @@ function finishReleasedFileDownload(downloadId) {
 }
 
 chrome.downloads.onChanged.addListener((delta) => {
-  if (delta.state?.current !== "complete" && delta.state?.current !== "interrupted") return
-  finishReleasedFileDownload(delta.id)
+  if (delta.state?.current === "interrupted") {
+    releasedFileDownloadIds.delete(delta.id)
+    finishReleasedFileDownload(delta.id)
+  } else if (delta.state?.current === "complete") {
+    finishReleasedFileDownload(delta.id)
+  }
+})
+
+function trackReleasedFileDownloadUrl(url) {
+  const timer = setTimeout(() => releasedFileDownloadUrls.delete(url), 30 * 60 * 1000)
+  releasedFileDownloadUrls.set(url, timer)
+}
+
+function consumeReleasedFileDownloadUrl(url) {
+  const timer = releasedFileDownloadUrls.get(url)
+  if (!timer) return false
+  clearTimeout(timer)
+  releasedFileDownloadUrls.delete(url)
+  return true
+}
+
+chrome.downloads.onCreated.addListener((download) => {
+  if (
+    consumeReleasedFileDownloadUrl(download.url) ||
+    (download.finalUrl && consumeReleasedFileDownloadUrl(download.finalUrl))
+  ) {
+    releasedFileDownloadIds.add(download.id)
+  }
 })
 
 async function notifyDownload(downloadId, title, message) {
@@ -573,6 +604,8 @@ async function checkDownloadSource(config, session, domain) {
 }
 
 async function scanCompletedDownload(downloadId) {
+  if (releasedFileDownloadIds.delete(downloadId)) return
+
   try {
     const downloads = await chrome.downloads.search({ id: downloadId })
     const download = downloads[0]

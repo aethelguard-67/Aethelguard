@@ -99,5 +99,6 @@ approves a release request, the user can click **Download file** on the
 dashboard's quarantine page. This requires the extension and native host to be
 installed and signed in to the same account on the Windows computer that holds
 the quarantined file. The file is transferred to Chrome over a one-time
-loopback connection and is not uploaded to Aethelguard. Only download or run a
-file if you have independently confirmed that it is safe.
+loopback connection and is not uploaded to Aethelguard. An approved download is
+not automatically scanned and quarantined again. Only download or run a file
+if you have independently confirmed that it is safe.
