@@ -1,9 +1,13 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
+using System.Net;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 using System.Web.Script.Serialization;
 
 internal static class NativeHost
@@ -79,6 +83,13 @@ internal static class NativeHost
             string expectedHash = GetString(request, "sha256").ToLowerInvariant();
             if (!IsSha256(expectedHash)) return Failure("The expected file hash is invalid.");
             return Quarantine(path, expectedHash);
+        }
+
+        if (operation == "prepare-download")
+        {
+            string expectedHash = GetString(request, "sha256");
+            if (!IsSha256(expectedHash)) return Failure("The expected file hash is invalid.");
+            return PrepareDownload(expectedHash.ToLowerInvariant(), GetString(request, "fileName"));
         }
 
         return Failure("Unsupported native host operation.");
@@ -237,6 +248,246 @@ internal static class NativeHost
             }
             throw;
         }
+    }
+
+    private static Dictionary<string, object> PrepareDownload(string expectedHash, string requestedName)
+    {
+        string quarantineDirectory = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "Aethelguard",
+            "Quarantine");
+        if (!Directory.Exists(quarantineDirectory))
+        {
+            throw new FileNotFoundException("The quarantined file was not found on this computer.");
+        }
+
+        string quarantinedPath = null;
+        foreach (string candidate in Directory.GetFiles(quarantineDirectory))
+        {
+            if (!candidate.EndsWith(".aethelguard-quarantined", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            FileAttributes attributes = File.GetAttributes(candidate);
+            if ((attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
+            {
+                continue;
+            }
+            if (String.Equals(HashFile(candidate), expectedHash, StringComparison.OrdinalIgnoreCase))
+            {
+                quarantinedPath = candidate;
+                break;
+            }
+        }
+        if (quarantinedPath == null)
+        {
+            throw new FileNotFoundException("The approved quarantined file was not found on this computer.");
+        }
+
+        string downloadName = SafeDownloadFileName(requestedName);
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        string token = CreateDownloadToken();
+
+        var serverThread = new Thread(delegate()
+        {
+            ServeDownload(listener, token, quarantinedPath, expectedHash, downloadName);
+        });
+        serverThread.IsBackground = true;
+        try
+        {
+            serverThread.Start();
+        }
+        catch
+        {
+            listener.Stop();
+            throw;
+        }
+
+        return new Dictionary<string, object>
+        {
+            { "ok", true },
+            { "url", "http://127.0.0.1:" + port + "/" + token }
+        };
+    }
+
+    private static string SafeDownloadFileName(string value)
+    {
+        string name = Path.GetFileName(value ?? String.Empty);
+        var builder = new StringBuilder(name.Length);
+        foreach (char character in name)
+        {
+            if (Char.IsControl(character) || Array.IndexOf(Path.GetInvalidFileNameChars(), character) >= 0 ||
+                character == '"' || character == '\'' || character == ';')
+            {
+                builder.Append('_');
+            }
+            else
+            {
+                builder.Append(character);
+            }
+        }
+
+        name = builder.ToString().Trim().TrimEnd('.', ' ');
+        if (String.IsNullOrWhiteSpace(name) || name == "." || name == "..")
+        {
+            name = "released-file";
+        }
+
+        string stem = name.Split('.')[0].ToUpperInvariant();
+        if (stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL" ||
+            (stem.Length == 4 && (stem.StartsWith("COM", StringComparison.Ordinal) ||
+                                  stem.StartsWith("LPT", StringComparison.Ordinal)) &&
+             stem[3] >= '1' && stem[3] <= '9'))
+        {
+            name = "_" + name;
+        }
+        return name;
+    }
+
+    private static string CreateDownloadToken()
+    {
+        byte[] bytes = new byte[32];
+        using (var random = new RNGCryptoServiceProvider())
+        {
+            random.GetBytes(bytes);
+        }
+        return ToHex(bytes);
+    }
+
+    private static void ServeDownload(
+        TcpListener listener,
+        string token,
+        string path,
+        string expectedHash,
+        string downloadName)
+    {
+        TcpClient client = null;
+        NetworkStream stream = null;
+        bool responseStarted = false;
+        try
+        {
+            listener.Server.ReceiveTimeout = 120000;
+            bool authorized = false;
+            for (int attempt = 0; attempt < 5; attempt++)
+            {
+                client = listener.AcceptTcpClient();
+                stream = client.GetStream();
+                stream.ReadTimeout = 15000;
+                if (IsAuthorizedDownloadRequest(stream, token))
+                {
+                    authorized = true;
+                    break;
+                }
+
+                WriteHttpStatus(stream, 404, "Not Found");
+                stream.Dispose();
+                client.Dispose();
+                stream = null;
+                client = null;
+            }
+            if (!authorized)
+            {
+                return;
+            }
+
+            using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            using (var sha256 = SHA256.Create())
+            {
+                string actualHash = ToHex(sha256.ComputeHash(file));
+                if (!String.Equals(actualHash, expectedHash, StringComparison.OrdinalIgnoreCase))
+                {
+                    WriteHttpStatus(stream, 409, "File Changed");
+                    responseStarted = true;
+                    return;
+                }
+
+                file.Position = 0;
+                string asciiName = AsciiFileName(downloadName);
+                string header =
+                    "HTTP/1.1 200 OK\r\n" +
+                    "Content-Type: application/octet-stream\r\n" +
+                    "Content-Length: " + file.Length.ToString(CultureInfo.InvariantCulture) + "\r\n" +
+                    "Content-Disposition: attachment; filename=\"" + asciiName + "\"; filename*=UTF-8''" +
+                    Uri.EscapeDataString(downloadName) + "\r\n" +
+                    "Cache-Control: no-store\r\n" +
+                    "X-Content-Type-Options: nosniff\r\n" +
+                    "Connection: close\r\n\r\n";
+                byte[] headerBytes = Encoding.ASCII.GetBytes(header);
+                stream.Write(headerBytes, 0, headerBytes.Length);
+                responseStarted = true;
+                file.CopyTo(stream);
+                stream.Flush();
+            }
+        }
+        catch (Exception error)
+        {
+            Console.Error.WriteLine("Released-file download server failed: " + error.GetType().Name);
+            if (!responseStarted && stream != null)
+            {
+                try
+                {
+                    WriteHttpStatus(stream, 500, "Local Download Failed");
+                }
+                catch (IOException)
+                {
+                    Console.Error.WriteLine("Could not send the local download error response.");
+                }
+            }
+        }
+        finally
+        {
+            if (stream != null) stream.Dispose();
+            if (client != null) client.Dispose();
+            listener.Stop();
+        }
+    }
+
+    private static bool IsAuthorizedDownloadRequest(NetworkStream stream, string token)
+    {
+        var requestBytes = new MemoryStream();
+        byte[] buffer = new byte[1];
+        while (requestBytes.Length < 16384)
+        {
+            int read = stream.Read(buffer, 0, 1);
+            if (read == 0) return false;
+            requestBytes.WriteByte(buffer[0]);
+            byte[] current = requestBytes.GetBuffer();
+            long length = requestBytes.Length;
+            if (length >= 4 &&
+                current[length - 4] == 13 && current[length - 3] == 10 &&
+                current[length - 2] == 13 && current[length - 1] == 10)
+            {
+                string headers = Encoding.ASCII.GetString(current, 0, (int)length);
+                string firstLine = headers.Split(new[] { "\r\n" }, StringSplitOptions.None)[0];
+                string[] parts = firstLine.Split(' ');
+                return parts.Length == 3 && parts[0] == "GET" &&
+                    parts[1] == "/" + token &&
+                    (parts[2] == "HTTP/1.1" || parts[2] == "HTTP/1.0");
+            }
+        }
+        return false;
+    }
+
+    private static string AsciiFileName(string value)
+    {
+        var builder = new StringBuilder(value.Length);
+        foreach (char character in value)
+        {
+            builder.Append(character >= 32 && character <= 126 ? character : '_');
+        }
+        return builder.ToString();
+    }
+
+    private static void WriteHttpStatus(NetworkStream stream, int status, string reason)
+    {
+        string response = "HTTP/1.1 " + status + " " + reason + "\r\n" +
+            "Content-Length: 0\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n";
+        byte[] bytes = Encoding.ASCII.GetBytes(response);
+        stream.Write(bytes, 0, bytes.Length);
+        stream.Flush();
     }
 
     private static byte[] ReadExact(Stream stream, int count, bool allowCleanEnd)

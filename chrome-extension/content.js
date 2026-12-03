@@ -1,6 +1,50 @@
 (() => {
   if (window.top !== window || document.getElementById("aethelguard-url-guard")) return
 
+  const dashboardOrigins = new Set([
+    "https://www.aethelguard.xyz",
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+  ])
+  const releasedDownloadRequest = "AETHELGUARD_DOWNLOAD_RELEASED_FILE"
+  const releasedDownloadResult = "AETHELGUARD_DOWNLOAD_RELEASED_FILE_RESULT"
+
+  if (dashboardOrigins.has(location.origin)) {
+    window.addEventListener("message", (event) => {
+      if (event.source !== window || event.origin !== location.origin) return
+      const request = event.data
+      if (
+        request?.type !== releasedDownloadRequest ||
+        typeof request.requestId !== "string" ||
+        !/^[0-9a-f-]{36}$/i.test(request.requestId) ||
+        typeof request.incidentId !== "string" ||
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(request.incidentId)
+      ) {
+        return
+      }
+
+      chrome.runtime.sendMessage(
+        {
+          type: releasedDownloadRequest,
+          requestId: request.requestId,
+          incidentId: request.incidentId,
+        },
+        (response) => {
+          const runtimeError = chrome.runtime.lastError
+          window.postMessage(
+            {
+              type: releasedDownloadResult,
+              requestId: request.requestId,
+              ok: !runtimeError && response?.ok === true,
+              error: runtimeError?.message || response?.error,
+            },
+            location.origin,
+          )
+        },
+      )
+    })
+  }
+
   const host = document.createElement("div")
   host.id = "aethelguard-url-guard"
   host.style.cssText = "all:initial;position:fixed;right:16px;top:16px;z-index:2147483647"

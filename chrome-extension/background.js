@@ -1,10 +1,17 @@
 const REPORT_CACHE_MS = 30 * 60 * 1000
 const NATIVE_HOST = "com.aethelguard.file_guard"
 const HEARTBEAT_ALARM = "aethelguard-extension-heartbeat"
+const RELEASED_DOWNLOAD_REQUEST = "AETHELGUARD_DOWNLOAD_RELEASED_FILE"
+const DASHBOARD_ORIGINS = new Set([
+  "https://www.aethelguard.xyz",
+  "http://localhost:3000",
+  "http://127.0.0.1:3000",
+])
 const reportCache = new Map()
 const pendingReports = new Map()
 const sourceReportCache = new Map()
 const notificationTimers = new Map()
+const releasedFileDownloads = new Map()
 let heartbeatInProgress = false
 
 function normalizedPublicUrl(value) {
@@ -230,7 +237,38 @@ async function requestReport(url) {
   }
 }
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.type === RELEASED_DOWNLOAD_REQUEST) {
+    let senderOrigin = null
+    try {
+      senderOrigin = new URL(sender.url).origin
+    } catch (error) {
+      sendResponse({ ok: false, error: "The dashboard sender URL is invalid." })
+      return
+    }
+    if (!sender.tab || sender.frameId !== 0 || !DASHBOARD_ORIGINS.has(senderOrigin)) {
+      sendResponse({ ok: false, error: "Released-file downloads are only available from the Aethelguard dashboard." })
+      return
+    }
+    if (
+      typeof message.incidentId !== "string" ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(message.incidentId)
+    ) {
+      sendResponse({ ok: false, error: "The incident ID is invalid." })
+      return
+    }
+
+    startReleasedFileDownload(message.incidentId)
+      .then(() => sendResponse({ ok: true }))
+      .catch((error) => {
+        sendResponse({
+          ok: false,
+          error: error instanceof Error ? error.message : "Unable to download the released file.",
+        })
+      })
+    return true
+  }
+
   if (message?.type !== "AETHELGUARD_CHECK_URL" || typeof message.url !== "string") return
 
   chrome.storage.local.get("urlChecksEnabled")
@@ -271,6 +309,141 @@ function sendNativeMessage(message) {
     })
   })
 }
+
+function connectNativeDownload(file) {
+  return new Promise((resolve, reject) => {
+    const port = chrome.runtime.connectNative(NATIVE_HOST)
+    let settled = false
+    const timeout = setTimeout(() => {
+      if (settled) return
+      settled = true
+      port.disconnect()
+      reject(new Error("The local file helper timed out preparing the download."))
+    }, 120_000)
+
+    port.onMessage.addListener((response) => {
+      if (settled) return
+      if (!response || response.ok !== true || typeof response.url !== "string") {
+        settled = true
+        clearTimeout(timeout)
+        port.disconnect()
+        reject(new Error(response?.error || "The local file helper could not prepare the download."))
+        return
+      }
+
+      let downloadUrl
+      try {
+        downloadUrl = new URL(response.url)
+      } catch {
+        settled = true
+        clearTimeout(timeout)
+        port.disconnect()
+        reject(new Error("The local file helper returned an invalid download URL."))
+        return
+      }
+      if (downloadUrl.protocol !== "http:" || downloadUrl.hostname !== "127.0.0.1" || !downloadUrl.port) {
+        settled = true
+        clearTimeout(timeout)
+        port.disconnect()
+        reject(new Error("The local file helper returned an unsafe download URL."))
+        return
+      }
+
+      settled = true
+      clearTimeout(timeout)
+      resolve({ port, url: downloadUrl.toString() })
+    })
+
+    port.onDisconnect.addListener(() => {
+      if (settled) return
+      settled = true
+      clearTimeout(timeout)
+      reject(new Error(chrome.runtime.lastError?.message || "The local file helper disconnected unexpectedly."))
+    })
+
+    port.postMessage({
+      operation: "prepare-download",
+      sha256: file.sha256,
+      fileName: file.fileName,
+    })
+  })
+}
+
+async function startReleasedFileDownload(incidentId) {
+  const config = await getConfig()
+  let session = await getSession(config)
+  const endpoint = new URL("/api/extension/released-file", config.apiBaseUrl)
+  endpoint.searchParams.set("incidentId", incidentId)
+  const send = (accessToken) => fetch(endpoint, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+    cache: "no-store",
+  })
+
+  let response = await send(session.access_token)
+  if (response.status === 401) {
+    session = await refreshSession(config, session)
+    response = await send(session.access_token)
+  }
+
+  let result
+  try {
+    result = await response.json()
+  } catch {
+    throw new Error(`The release service returned an invalid response (HTTP ${response.status}).`)
+  }
+  if (!response.ok) throw new Error(result.error || `The release service failed (HTTP ${response.status}).`)
+  if (
+    typeof result.fileName !== "string" ||
+    !result.fileName ||
+    typeof result.sha256 !== "string" ||
+    !/^[0-9a-f]{64}$/i.test(result.sha256)
+  ) {
+    throw new Error("The release service returned invalid file details.")
+  }
+
+  const nativeDownload = await connectNativeDownload({
+    fileName: result.fileName,
+    sha256: result.sha256.toLowerCase(),
+  })
+
+  try {
+    const fileName = result.fileName
+      .replace(/[\\/:*?"<>|\u0000-\u001f]/g, "_")
+      .replace(/[. ]+$/g, "")
+      .trim() || "released-file"
+    const downloadId = await chrome.downloads.download({
+      url: nativeDownload.url,
+      filename: fileName,
+    })
+    const timer = setTimeout(() => finishReleasedFileDownload(downloadId), 30 * 60 * 1000)
+    releasedFileDownloads.set(downloadId, { port: nativeDownload.port, timer })
+
+    try {
+      const [download] = await chrome.downloads.search({ id: downloadId })
+      if (download && (download.state === "complete" || download.state === "interrupted")) {
+        finishReleasedFileDownload(downloadId)
+      }
+    } catch (error) {
+      console.error("Unable to check released-file download state:", error)
+    }
+  } catch (error) {
+    nativeDownload.port.disconnect()
+    throw error
+  }
+}
+
+function finishReleasedFileDownload(downloadId) {
+  const pending = releasedFileDownloads.get(downloadId)
+  if (!pending) return
+  clearTimeout(pending.timer)
+  pending.port.disconnect()
+  releasedFileDownloads.delete(downloadId)
+}
+
+chrome.downloads.onChanged.addListener((delta) => {
+  if (delta.state?.current !== "complete" && delta.state?.current !== "interrupted") return
+  finishReleasedFileDownload(delta.id)
+})
 
 async function notifyDownload(downloadId, title, message) {
   const notificationId = `aethelguard-download-${downloadId}`

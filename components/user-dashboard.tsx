@@ -58,6 +58,40 @@ type UrlScanCounts = {
   malicious: number
 }
 
+function requestReleasedFileDownload(incidentId: string) {
+  return new Promise<void>((resolve, reject) => {
+    const requestId = crypto.randomUUID()
+    const timeout = window.setTimeout(() => {
+      window.removeEventListener("message", onMessage)
+      reject(new Error("The extension did not respond. Make sure it is installed, reloaded, and signed in on this computer."))
+    }, 120_000)
+
+    function onMessage(event: MessageEvent) {
+      if (
+        event.source !== window ||
+        event.origin !== window.location.origin ||
+        event.data?.type !== "AETHELGUARD_DOWNLOAD_RELEASED_FILE_RESULT" ||
+        event.data.requestId !== requestId
+      ) {
+        return
+      }
+      window.clearTimeout(timeout)
+      window.removeEventListener("message", onMessage)
+      if (event.data.ok === true) {
+        resolve()
+      } else {
+        reject(new Error(typeof event.data.error === "string" ? event.data.error : "The file download could not be started."))
+      }
+    }
+
+    window.addEventListener("message", onMessage)
+    window.postMessage(
+      { type: "AETHELGUARD_DOWNLOAD_RELEASED_FILE", requestId, incidentId },
+      window.location.origin,
+    )
+  })
+}
+
 const emptyUrlScanCounts: UrlScanCounts = { safe: 0, suspicious: 0, malicious: 0 }
 
 function UrlScanBreakdown({
@@ -639,6 +673,7 @@ export function UserQuarantine({ userId }: { userId: string }) {
   const { incidents, requests, error, setError, reload } = useUserIncidents(userId)
   const [reasons, setReasons] = useState<Record<string, string>>({})
   const [busyId, setBusyId] = useState<string | null>(null)
+  const [downloadError, setDownloadError] = useState<string | null>(null)
   const sortedIncidents = incidents
 
   async function requestRelease(incidentId: string) {
@@ -662,6 +697,18 @@ export function UserQuarantine({ userId }: { userId: string }) {
     setBusyId(null)
   }
 
+  async function downloadReleasedFile(incidentId: string) {
+    setBusyId(incidentId)
+    setDownloadError(null)
+    try {
+      await requestReleasedFileDownload(incidentId)
+    } catch (downloadFailure) {
+      setDownloadError(downloadFailure instanceof Error ? downloadFailure.message : "The file download could not be started.")
+    } finally {
+      setBusyId(null)
+    }
+  }
+
   return (
     <div className="mx-auto flex max-w-6xl flex-col gap-6">
       <div>
@@ -672,6 +719,11 @@ export function UserQuarantine({ userId }: { userId: string }) {
       </div>
 
       {error && <ErrorNotice message={error} />}
+      {downloadError && (
+        <p role="alert" className="rounded-lg border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive">
+          Download failed: {downloadError}
+        </p>
+      )}
 
       {sortedIncidents.length === 0 ? (
         <div className="rounded-xl border border-dashed border-border bg-card py-16 text-center">
@@ -759,6 +811,26 @@ export function UserQuarantine({ userId }: { userId: string }) {
                         </div>
                       </>
                     )}
+                  </div>
+                )}
+                {!blocked && (
+                  <div className="mt-5 border-t border-border pt-4">
+                    <p className="mb-3 text-sm text-muted-foreground">
+                      Download using Chrome&apos;s normal settings on the computer where the file was quarantined. The Aethelguard extension and native helper must be installed and signed in.
+                    </p>
+                    <div className="flex justify-end">
+                      <Button
+                        size="sm"
+                        disabled={busyId === incident.id}
+                        onClick={() => void downloadReleasedFile(incident.id)}
+                        className="gap-2"
+                      >
+                        {busyId === incident.id
+                          ? <LoaderCircle className="size-4 animate-spin" />
+                          : <Download className="size-4" />}
+                        Download file
+                      </Button>
+                    </div>
                   </div>
                 )}
               </li>

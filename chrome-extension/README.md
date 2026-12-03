@@ -44,7 +44,8 @@ server. File contents remain on the computer.
    ```
    Enter the extension ID when prompted. The installer builds a small
    Windows-only native helper and registers it for the current Windows user;
-   administrator access is not required. Reload the extension in Chrome.
+   administrator access is not required. After updating the native helper
+   source, rerun this installer and reload the extension in Chrome.
 4. The extension connects to the hosted Aethelguard app at
    `https://www.aethelguard.xyz` and automatically gets the app's public
    Supabase URL and publishable/anon key. The site must be deployed and its
@@ -93,6 +94,10 @@ Uninstalling removes the Chrome native-host registration and executable. It
 does not delete quarantined files.
 
 Quarantined files remain under `%LOCALAPPDATA%\Aethelguard\Quarantine` with
-`.aethelguard-quarantined` appended to their names. They are not automatically
-restored. Only restore a file if you have independently confirmed that it is
-safe.
+`.aethelguard-quarantined` appended to their names. After an administrator
+approves a release request, the user can click **Download file** on the
+dashboard's quarantine page. This requires the extension and native host to be
+installed and signed in to the same account on the Windows computer that holds
+the quarantined file. The file is transferred to Chrome over a one-time
+loopback connection and is not uploaded to Aethelguard. Only download or run a
+file if you have independently confirmed that it is safe.
