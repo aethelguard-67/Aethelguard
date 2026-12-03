@@ -1,11 +1,15 @@
 "use client"
 
-import { useState } from "react"
+import { useEffect, useState } from "react"
 import Image from "next/image"
 import { useRouter } from "next/navigation"
 import { KeyRound, Loader2, LockKeyhole, Mail, ShieldCheck, UserRoundPlus } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { createSupabaseBrowserClient, isSupabaseConfigured } from "@/lib/supabase/client"
+
+function getEmailCallbackUrl() {
+  return new URL("/auth/callback", process.env.NEXT_PUBLIC_SITE_URL || window.location.origin).toString()
+}
 
 async function readApiResponse(response: Response) {
   const body = await response.text()
@@ -32,6 +36,19 @@ export function LoginForm() {
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [confirmationPending, setConfirmationPending] = useState(false)
+
+  useEffect(() => {
+    if (!confirmationPending) return
+
+    function handleEmailVerified(event: StorageEvent) {
+      if (event.key === "aethelguard:email-verified" && event.newValue) {
+        router.replace("/dashboard")
+      }
+    }
+
+    window.addEventListener("storage", handleEmailVerified)
+    return () => window.removeEventListener("storage", handleEmailVerified)
+  }, [confirmationPending, router])
 
   function getLoginDestination() {
     return new URLSearchParams(window.location.search).get("next") === "/settings" ? "/settings" : "/dashboard"
@@ -92,7 +109,7 @@ export function LoginForm() {
         password,
         options: {
           data: { name: displayName.trim() },
-          emailRedirectTo: `${window.location.origin}/auth/callback`,
+          emailRedirectTo: getEmailCallbackUrl(),
         },
       })
       if (signUpError) throw signUpError
@@ -119,7 +136,7 @@ export function LoginForm() {
       const { error: resendError } = await createSupabaseBrowserClient().auth.resend({
         type: "signup",
         email: email.trim(),
-        options: { emailRedirectTo: `${window.location.origin}/auth/callback` },
+        options: { emailRedirectTo: getEmailCallbackUrl() },
       })
       if (resendError) throw resendError
       setNotice("If this email has a pending confirmation, Supabase will send another link. Check your inbox and spam folder.")

@@ -25,14 +25,22 @@ server-side file-hash and URL reputation lookups. No sample records are inserted
 2. Copy `.env.example` to `.env.local`. Set `NEXT_PUBLIC_SUPABASE_URL` and
    `NEXT_PUBLIC_SUPABASE_ANON_KEY` from the project API settings. Set
    `SUPABASE_SERVICE_ROLE_KEY` from the project API settings and
-   `VIRUSTOTAL_API_KEY` to a VirusTotal API key. Keep both keys server-only;
-   never add them to a `NEXT_PUBLIC_` variable or the browser extension.
+   `VIRUSTOTAL_API_KEY` to a VirusTotal API key. Set `NEXT_PUBLIC_SITE_URL` to
+   the deployed app's origin (for example, `https://your-app.example.com`) in
+   production; leave it unset for local development. Keep the service-role and
+   VirusTotal keys server-only; never add them to a `NEXT_PUBLIC_` variable or
+   the browser extension.
 3. Enable email/password sign-in in Supabase Auth. Users can create accounts
    from the login page; the profile trigger creates a `user` profile for each
-   new Supabase Auth account. If email confirmation is enabled, add your app's
-   `/auth/callback` URL to Supabase **Authentication → URL Configuration →
-   Redirect URLs** and require users to confirm before signing in. Never expose
-   a service-role key in the browser.
+   new Supabase Auth account. If email confirmation is enabled, set Supabase
+   **Authentication → URL Configuration → Site URL** to the deployed app
+   origin, and add its `/auth/callback` URL to **Redirect URLs**. Add
+   `http://localhost:3000/auth/callback` there only for local development.
+   Confirmation links take the current tab to the dashboard and notify an
+   already-open signup tab to do the same. The browser or email app may still
+   open the confirmation link in a separate tab. If you changed the redirect
+   URL, resend any confirmation email created before the change. Never expose a
+   service-role key in the browser.
 4. In Supabase **Authentication → Bot and Abuse Protection**, make sure CAPTCHA
    is disabled; the admin password sign-in does not use a CAPTCHA provider.
 5. For administrator email verification, create a Resend API key, verify the

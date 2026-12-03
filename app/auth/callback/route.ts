@@ -10,7 +10,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.redirect(new URL("/login?auth_error=callback", request.url))
   }
 
-  const response = NextResponse.redirect(new URL("/dashboard", request.url))
+  const response = NextResponse.redirect(new URL("/auth/verified", request.url))
   const supabase = createServerClient(url, anonKey, {
     cookies: {
       getAll() {
